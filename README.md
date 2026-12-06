@@ -4,7 +4,7 @@ Supports every 21:9 and 32:9 resolution
 
 # CNF ultrawide
 
-Run `ultrawide-series-x.cmd` or `ultrawide-series-s.cmd` from the CNF folder to select the corresponding console profile. Both launchers read the game folder, FPS cap, memory budget, and add-ons from `options.ini`. Use `-Intro` to play the intro video or `-Check` to verify that the required files are present without launching the game.
+Run `ultrawide-series-x.cmd` or `ultrawide-series-s.cmd` from the CNF folder to select the corresponding console profile. Both launchers read the game folder from `game-dir.txt` (written by CNF's `configure.cmd`), the base resolution from the game's settings (`data\7952987A\settings.ini`, set with F10), and the FPS cap, memory budget, and add-ons from `options.ini`. Use `-Intro` to play the intro video or `-Check` to verify that the required files are present without launching the game.
 
 The Series S launcher selects the original Series S profile through CNF. Both profiles share the ultrawide display and input code. After a run, `logs\play.log` records the selected profile and the ultrawide output size.
 
@@ -36,9 +36,9 @@ The descriptors come from CNF's own ring, and the image takes about 45 MB of vid
 
 ## Display
 
-The mod uses `resolution` in `options.ini` to select an ultrawide output at launch. Both launchers default to the `aspect_ratio` in `settings.ini` (21:9). Pass `-AspectRatio 32:9` for a 32:9 display. For example, `ultrawide-series-s.cmd -AspectRatio 32:9` with `resolution = 2560x1440` selects 5120×1440.
+The mod takes a base resolution and widens it to an ultrawide output at launch. Since larp `v2026.12.06-amd-4.5`, the base resolution is the game's own setting (F10, kept in `data\7952987A\settings.ini`). Older CNF packages kept it as `resolution` in `options.ini`, and that key still wins when it is there. Both launchers default to the `aspect_ratio` in `settings.ini` (21:9). Pass `-AspectRatio 32:9` for a 32:9 display. For example, `ultrawide-series-s.cmd -AspectRatio 32:9` with a base resolution of 2560×1440 selects 5120×1440.
 
-| `resolution` in `options.ini` | 21:9 output | 32:9 output | Centered interface |
+| Base resolution | 21:9 output | 32:9 output | Centered interface |
 | --- | --- | --- | --- |
 | `default` or `2560x1440` | 3440×1440 | 5120×1440 | 2560×1440 |
 | `1920x1080` | 2560×1080 | 3840×1080 | 1920×1080 |
@@ -46,13 +46,15 @@ The mod uses `resolution` in `options.ini` to select an ultrawide output at laun
 | `1664x936` | 2240×936 | 3328×936 | 1664×936 |
 | `1280x720` | 1720×720 | 2560×720 | 1280×720 |
 
-When the selected output matches the Windows display resolution, the game fills the monitor in a borderless window. The standard launchers use the resolution in `options.ini` directly.
+When the selected output matches the Windows display resolution, the game fills the monitor in a borderless window. A smaller output, such as 21:9 on a 32:9 monitor, is shown pillarboxed: larp 4.5 fits the picture to the window, and the mod fits the interface to the picture. The standard launchers use the base resolution directly.
 
 The 3D scene uses the ultrawide aspect ratio and the render scale selected in the game. The 16:9 interface layer, including the HUD and loading screen artwork, keeps its proportions in the center unless `hud_aspect` widens the HUD. Fullscreen menus, including the Map, Log, and Progress tabs, have black bars on both sides. Mouse clicks use the center area. Full-display recording captures the window overlay that draws the bars.
 
 The mod hides its side bars while the game's `photomode` script is active. The photo capture pass uses the ultrawide output aspect when its code is recognized. The in-game aspect menu can still show the original framing presets.
 
 The map uses the last mouse or controller input, including input before it opens. Moving the mouse, clicking, or scrolling makes the map cursor follow the pointer. Pressing a controller button or moving a stick or trigger switches the cursor back to the center.
+
+With larp `v2026.12.06-amd-4.5`, the map mouse and the menu mouse positions are not ported yet. That release replaced larp's mouse handling with its own mouse and keyboard mode (Darner, `darner_mouse`), and the code the mod patched for the map cursor and the menu mouse is gone. The mod then leaves both to larp, and `logs\play.log` says so. The map cursor does not follow the mouse in either mode: with Darner mode on, the pointer moves on the map without effect, and with `darner_mouse = off` (in `options.ini` and in the game's F10 settings) the map ignores the mouse too. Display, HUD layout, loading screens, fullscreen menus and the controller work as described.
 
 To move the mod, copy the `mods\ultrawide` folder (including `settings.ini`), `ultrawide-series-x.cmd`, `ultrawide-series-s.cmd`, and `bin\dxgi.dll` from this package. Both launchers use the original `bin\larp.exe`, the saves in `data\`, the cache in `cache\`, and the shaders and libraries in `bin\`. For a standard launch, use `series-x.cmd` or `series-s.cmd`.
 

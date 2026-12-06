@@ -205,7 +205,10 @@ struct ControllerSample {
 static_assert(sizeof(ControllerSample) == 28);
 using ControllerReader = void (*)(void*, std::size_t, std::uint32_t, std::uint32_t, const ControllerSample*);
 ControllerReader read_controller = nullptr;
-const std::vector<Byte> controller_prologue{0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xe8, 0x00, 0x00, 0x00};
+// push r14; push rsi; push rdi; push rbx; sub rsp, 0xE8 (larp before 4.5) or 0x108 (4.5)
+const std::vector<Byte> controller_prologue_old{0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xe8, 0x00, 0x00, 0x00};
+const std::vector<Byte> controller_prologue_v45{0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x08, 0x01, 0x00, 0x00};
+const std::vector<Byte>& controller_prologue_for(bool v45) { return v45 ? controller_prologue_v45 : controller_prologue_old; }
 
 struct Patch {
     std::uint32_t rva;
@@ -237,6 +240,7 @@ std::vector<Byte> absolute_jump(std::uintptr_t destination) {
 }
 
 void set_map_mouse_active(bool active) {
+    if (!host_layout.mouse_active) return;
     InterlockedExchange8(reinterpret_cast<volatile char*>(host + host_layout.mouse_active), active);
 }
 
@@ -279,6 +283,7 @@ void track_controller(void* packets, std::size_t slot, std::uint32_t packet, std
 }
 
 bool prepare_controller_reader() {
+    const auto& controller_prologue = controller_prologue_for(host_layout.controller_v45);
     if (std::memcmp(host + host_layout.controller, controller_prologue.data(), controller_prologue.size()) != 0) return false;
     auto code = controller_prologue;
     const auto resume = absolute_jump(reinterpret_cast<std::uintptr_t>(host + host_layout.controller + code.size()));
@@ -472,7 +477,9 @@ bool fit_ui_plane(D3D12_VIEWPORT& viewport, UINT target_width, UINT target_heigh
 bool fit_super_ultrawide_plane(D3D12_VIEWPORT& viewport, ID3D12Resource* const* plane, UINT blend) {
     viewport.MinDepth = 0.0f;
     viewport.MaxDepth = 1.0f;
-    const float ui_width = viewport.Height * 16.0f / 9.0f;
+    // The viewport shows the whole output: larp 4.5 fits it to the window, so it can be narrower than
+    // the output (a 21:9 swap chain stretched over a 32:9 window). The UI keeps its share of it.
+    const float ui_width = viewport.Width * static_cast<float>(output.ui_width()) / static_cast<float>(output.width);
     if (!blend || viewport.Width <= ui_width) return false;
     // The title presents the 16:9 UI as the blended plane. Its allocation can differ from its layout.
     const float target_width = viewport.Width;
@@ -481,7 +488,7 @@ bool fit_super_ultrawide_plane(D3D12_VIEWPORT& viewport, ID3D12Resource* const* 
     static std::atomic_flag logged{};
     if (!logged.test_and_set(std::memory_order_relaxed)) {
         const auto source = (*plane)->GetDesc();
-        std::fprintf(stderr, "cnf-ultrawide: 32:9 overlay %llux%u fitted to %.0fx%.0f at x=%.0f in %.0fx%.0f\n",
+        std::fprintf(stderr, "cnf-ultrawide: overlay %llux%u fitted to %.0fx%.0f at x=%.0f in %.0fx%.0f\n",
             static_cast<unsigned long long>(source.Width), source.Height,
             viewport.Width, viewport.Height, viewport.TopLeftX, target_width, viewport.Height);
     }
@@ -497,6 +504,16 @@ void set_composite_viewport(ID3D12GraphicsCommandList* list, UINT target_width, 
 
 void set_super_ultrawide_viewport(ID3D12GraphicsCommandList* list, D3D12_VIEWPORT* viewport,
                                  ID3D12Resource* const* plane, UINT blend) {
+    fit_super_ultrawide_plane(*viewport, plane, blend);
+    list->RSSetViewports(1, viewport);
+}
+
+// larp 4.5: CNF has computed the plane's viewport (fitted to the window); fit the 16:9 UI into it.
+void set_v45_viewport(ID3D12GraphicsCommandList* list, D3D12_VIEWPORT* viewport,
+                      ID3D12Resource* const* plane, UINT blend) {
+    viewport->MinDepth = 0.0f;
+    viewport->MaxDepth = 1.0f;
+    // CNF presents the 16:9 UI as the blended plane, at 21:9 and at 32:9.
     fit_super_ultrawide_plane(*viewport, plane, blend);
     list->RSSetViewports(1, viewport);
 }
@@ -669,6 +686,12 @@ bool create_probe(ID3D12GraphicsCommandList* list) {
     return SUCCEEDED(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
         nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&probe.predicate)));
 }
+// larp 4.5's compositor binds 3 root constants after its root signature; setting the signature again
+// clears them, so they are put back from CNF's frame with its pipeline.
+void restore_root_constants(ID3D12GraphicsCommandList* list, const Byte* frame) {
+    if (host_layout.frame_constants) list->SetGraphicsRoot32BitConstants(1, 3, frame + host_layout.frame_constants, 0);
+}
+
 
 // Runs the overlay probe (when overlay is set) and the occupancy map. Returns whether the overlay
 // predicate was written this frame.
@@ -730,9 +753,10 @@ bool probe_overlay(ID3D12GraphicsCommandList* list, Byte* frame, D3D12_GPU_DESCR
     }
 
     // Put back CNF's target, root signature, pipeline and the plane's descriptor table.
-    list->OMSetRenderTargets(1, reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(frame + 0x270), FALSE, nullptr);
+    list->OMSetRenderTargets(1, reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(frame + host_layout.frame_rtv), FALSE, nullptr);
     list->SetGraphicsRootSignature(*reinterpret_cast<ID3D12RootSignature* const*>(host + host_layout.root_signature));
-    list->SetPipelineState(*reinterpret_cast<ID3D12PipelineState* const*>(frame + 0x2c0));
+    list->SetPipelineState(*reinterpret_cast<ID3D12PipelineState* const*>(frame + host_layout.frame_pipeline));
+    restore_root_constants(list, frame);
     list->SetGraphicsRootDescriptorTable(0, table);
     return overlay;
 }
@@ -950,6 +974,14 @@ struct RingSlot {
     D3D12_GPU_DESCRIPTOR_HANDLE gpu;
 };
 
+// The slot CNF took last: its plane's descriptor table (larp 4.5 keeps it in no register at the draw).
+D3D12_GPU_DESCRIPTOR_HANDLE last_ring_table() {
+    const auto counter = reinterpret_cast<volatile LONG*>(host + host_layout.ring_counter);
+    const auto index = static_cast<UINT>(*counter - 1) & 63u;
+    const auto offset = index * *reinterpret_cast<const UINT*>(host + host_layout.ring_increment);
+    return {*reinterpret_cast<const UINT64*>(host + host_layout.ring_gpu) + offset};
+}
+
 RingSlot ring_slot() {
     // As CNF takes a slot for a plane: the counter's next value modulo 64, times the descriptor size.
     const auto counter = reinterpret_cast<volatile LONG*>(host + host_layout.ring_counter);
@@ -1000,8 +1032,8 @@ bool draw_gpu_layout(ID3D12GraphicsCommandList* list, Byte* frame, D3D12_GPU_DES
             "cnf-ultrawide: the GPU HUD layout could not be created; boundaries are placed a few frames late\n", stderr);
     }
     if (!gpu.ready) return false;
-    const auto plane = (**reinterpret_cast<ID3D12Resource* const* const*>(frame + 0x348))->GetDesc();
-    const auto format = *reinterpret_cast<const DXGI_FORMAT*>(frame + 0x350);
+    const auto plane = (**reinterpret_cast<ID3D12Resource* const* const*>(frame + host_layout.frame_plane))->GetDesc();
+    const auto format = *reinterpret_cast<const DXGI_FORMAT*>(frame + host_layout.frame_format);
     const auto width = static_cast<UINT>(plane.Width);
     const auto image_width = static_cast<UINT>(std::lround(plane.Width * (hud_px / viewport.Width)));
     if (image_width <= width || !prepare_image(format, image_width, plane.Height)) {
@@ -1067,9 +1099,10 @@ bool draw_gpu_layout(ID3D12GraphicsCommandList* list, Byte* frame, D3D12_GPU_DES
     ++gpu.frames;
 
     // CNF's draw of the wider image over the HUD's width, with its target, root signature and pipeline.
-    list->OMSetRenderTargets(1, reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(frame + 0x270), FALSE, nullptr);
+    list->OMSetRenderTargets(1, reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(frame + host_layout.frame_rtv), FALSE, nullptr);
     list->SetGraphicsRootSignature(*reinterpret_cast<ID3D12RootSignature* const*>(host + host_layout.root_signature));
-    list->SetPipelineState(*reinterpret_cast<ID3D12PipelineState* const*>(frame + 0x2c0));
+    list->SetPipelineState(*reinterpret_cast<ID3D12PipelineState* const*>(frame + host_layout.frame_pipeline));
+    restore_root_constants(list, frame);
     list->SetGraphicsRootDescriptorTable(0, image_slot.gpu);
     D3D12_VIEWPORT wide = viewport;
     wide.TopLeftX = center - hud_px * 0.5f;
@@ -1081,22 +1114,49 @@ bool draw_gpu_layout(ID3D12GraphicsCommandList* list, Byte* frame, D3D12_GPU_DES
     return true;
 }
 
+// Diagnostics: each kind of plane CNF composites (size, blend, target) once, with what the mod did to it.
+void log_plane(ID3D12Resource* const* plane, UINT blend, std::uint64_t target, const D3D12_VIEWPORT& given,
+               const D3D12_VIEWPORT& fitted, bool ui) {
+    static std::uint64_t seen[32]{};
+    static std::atomic<int> count{0};
+    const auto desc = (*plane)->GetDesc();
+    const std::uint64_t key = (desc.Width << 40) ^ (std::uint64_t{desc.Height} << 24) ^ (std::uint64_t{blend} << 20) ^
+        (target & 0xfffff) ^ (static_cast<std::uint64_t>(given.Width) << 4);
+    const int n = count.load(std::memory_order_relaxed);
+    for (int i = 0; i < n && i < 32; ++i) if (seen[i] == key) return;
+    if (n >= 32) return;
+    seen[n] = key;
+    count.store(n + 1, std::memory_order_relaxed);
+    std::fprintf(stderr, "cnf-ultrawide: plane %llux%u blend %u target %ux%u viewport %.0fx%.0f at %.0f -> %.0fx%.0f at %.0f (%s)\n",
+        static_cast<unsigned long long>(desc.Width), desc.Height, blend, static_cast<UINT>(target),
+        static_cast<UINT>(target >> 32), given.Width, given.Height, given.TopLeftX, fitted.Width, fitted.Height,
+        fitted.TopLeftX, ui ? "UI fitted" : "kept");
+}
+
 void composite_plane(ID3D12GraphicsCommandList* list, Byte* frame, std::uint64_t target, UINT target_height,
                      D3D12_GPU_DESCRIPTOR_HANDLE table) {
     // Called in place of CNF's viewport, scissor, topology and draw for one plane. frame is CNF's RBP.
     const auto target_width = static_cast<UINT>(target);
     const D3D12_RECT full{0, 0, static_cast<LONG>(target_width), static_cast<LONG>(target >> 32)};
-    const auto plane = *reinterpret_cast<ID3D12Resource* const* const*>(frame + 0x348);
+    const auto plane = *reinterpret_cast<ID3D12Resource* const* const*>(frame + host_layout.frame_plane);
     D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(target_width), static_cast<float>(target_height), 0.0f, 1.0f};
     bool ui;
-    if (output.super_ultrawide() && host_layout.composite_arguments_verified) {
+    D3D12_VIEWPORT given{};
+    if (host_layout.composite_v45) {
+        // larp 4.5: CNF's viewport fitted to the window; the plane's table is the ring slot it took last.
+        table = last_ring_table();
+        std::memcpy(&viewport, frame + host_layout.frame_viewport, sizeof(viewport));
+        given = viewport;
+        ui = fit_super_ultrawide_plane(viewport, plane, frame[host_layout.frame_blend]);
+        log_plane(plane, frame[host_layout.frame_blend], target, given, viewport, ui);
+    } else if (output.super_ultrawide() && host_layout.composite_arguments_verified) {
         // Use CNF's initialized target viewport and the same blend flag as its pipeline.
-        std::memcpy(&viewport, frame + 0x298, sizeof(viewport));
-        ui = fit_super_ultrawide_plane(viewport, plane, frame[0x2cf]);
+        std::memcpy(&viewport, frame + host_layout.frame_viewport, sizeof(viewport));
+        ui = fit_super_ultrawide_plane(viewport, plane, frame[host_layout.frame_blend]);
     } else {
         ui = fit_ui_plane(viewport, target_width, target_height, plane);
     }
-    std::memcpy(frame + 0x298, &full, sizeof(full)); // CNF leaves its scissor rectangle here.
+    std::memcpy(frame + host_layout.frame_viewport, &full, sizeof(full)); // CNF leaves its scissor rectangle here.
     list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &full);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1116,8 +1176,12 @@ void composite_plane(ID3D12GraphicsCommandList* list, Byte* frame, std::uint64_t
 
     // The fitted viewport is centered in the target: recover the target's extent around it.
     const float center = viewport.TopLeftX + viewport.Width * 0.5f;
-    const float full_width = std::min(center, static_cast<float>(target_width) - center) * 2.0f;
-    const float spread = static_cast<float>(hud_width) * viewport.Height / static_cast<float>(output.height);
+    // larp 4.5: the output shows in CNF's viewport, which can be narrower than the target.
+    const float full_width = host_layout.composite_v45 ? given.Width :
+        std::min(center, static_cast<float>(target_width) - center) * 2.0f;
+    const float spread = host_layout.composite_v45 ?
+        static_cast<float>(hud_width) * given.Width / static_cast<float>(output.width) :
+        static_cast<float>(hud_width) * viewport.Height / static_cast<float>(output.height);
     const auto strips = hud_strips(center - full_width * 0.5f, full_width, viewport.Width, spread, edge);
     const bool photo = hud_layout.load(std::memory_order_relaxed) == HudLayout::photo;
     if (settings.seams == Settings::Seams::gpu &&
@@ -1202,6 +1266,39 @@ void composite_plane(ID3D12GraphicsCommandList* list, Byte* frame, std::uint64_t
 }
 
 Patch composite_viewport_patch(const MappedImage& image) {
+    if (host_layout.composite_v45 && host_layout.composite_draw_verified) {
+        // larp 4.5: the viewport through the draw (130 bytes). The target's packed size is in r15, its
+        // height in esi; composite_plane finds the plane's descriptor table in CNF's ring.
+        auto before = current_bytes(image, host_layout.composite, composite_draw_size);
+        std::vector<Byte> after{
+            0x48, 0x89, 0xf9,                                      // mov rcx, rdi
+            0x48, 0x89, 0xea,                                      // mov rdx, rbp
+            0x4d, 0x89, 0xf8,                                      // mov r8, r15
+            0x41, 0x89, 0xf1,                                      // mov r9d, esi
+            0x48, 0xc7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00,  // mov qword [rsp+0x20], 0 (table: from the ring)
+            0x48, 0xb8,                                            // mov rax, composite_plane
+        };
+        append(after, reinterpret_cast<std::uintptr_t>(composite_plane));
+        after.insert(after.end(), {0xff, 0xd0});                // call rax
+        after.resize(before.size(), 0x90);
+        return {host_layout.composite, std::move(before), std::move(after)};
+    }
+    if (host_layout.composite_v45) {
+        // larp 4.5: replace the depth range and the RSSetViewports call (40 bytes); the viewport CNF
+        // computed is already in its frame. set_v45_viewport sets the depth range itself.
+        auto before = current_bytes(image, host_layout.composite, composite_viewport_size);
+        std::vector<Byte> after{0x48, 0x89, 0xf9, 0x48, 0x8d, 0x95};          // mov rcx, rdi; lea rdx, [rbp+viewport]
+        append(after, host_layout.frame_viewport);
+        after.insert(after.end(), {0x4c, 0x8b, 0x85});                       // mov r8, [rbp+plane]
+        append(after, host_layout.frame_plane);
+        after.insert(after.end(), {0x44, 0x0f, 0xb6, 0x8d});                 // movzx r9d, byte ptr [rbp+blend]
+        append(after, host_layout.frame_blend);
+        after.insert(after.end(), {0x48, 0xb8});                             // mov rax, set_v45_viewport
+        append(after, reinterpret_cast<std::uintptr_t>(set_v45_viewport));
+        after.insert(after.end(), {0xff, 0xd0});                             // call rax
+        after.resize(before.size(), 0x90);
+        return {host_layout.composite, std::move(before), std::move(after)};
+    }
     if (host_layout.composite_draw_verified) {
         auto before = current_bytes(image, host_layout.composite, composite_draw_size);
         std::vector<Byte> after{
@@ -1427,31 +1524,48 @@ bool host_patches(const MappedImage& image, std::vector<Patch>& patches) {
     append(mode, output.width);
     append(mode, output.height);
     const auto presenter = host_layout.presenter;
-    const auto resume_branch = host_layout.map_resume + 2;
-    patches.insert(patches.end(), {
-        // The emulated DXGI output must advertise the same mode as the title's SDR table.
-        {host_layout.output_mode, {0x00, 0x0f, 0x00, 0x00, 0x70, 0x08, 0x00, 0x00}, mode},
-        // Keep the primary plane's width and height in the presenter. Overlays are still blended.
-        {presenter + 0x0b, {0x41, 0x0f, 0x47, 0xf8}, {0x90, 0x90, 0x90, 0x90}},
-        {presenter + 0x12, {0x45, 0x0f, 0x47, 0xf9}, {0x90, 0x90, 0x90, 0x90}},
-        {presenter + 0x20, {0x41, 0x0f, 0x47, 0xf8}, {0x90, 0x90, 0x90, 0x90}},
-        {presenter + 0x27, {0x45, 0x0f, 0x47, 0xf9}, {0x90, 0x90, 0x90, 0x90}},
-        {presenter + 0x4c, {0x0f, 0x47, 0xf9}, {0x90, 0x90, 0x90}},
-        {presenter + 0x52, {0x44, 0x0f, 0x47, 0xf8}, {0x90, 0x90, 0x90, 0x90}},
-        composite_viewport_patch(image),
-        menu_mouse_position_patch(),
-        {host_layout.controller, controller_prologue, absolute_jump(reinterpret_cast<std::uintptr_t>(track_controller))},
-        map_mouse_update_patch(image),
+    // The emulated DXGI output must advertise the same mode as the title's SDR table.
+    patches.push_back({host_layout.output_mode, {0x00, 0x0f, 0x00, 0x00, 0x70, 0x08, 0x00, 0x00}, mode});
+    // Keep the primary plane's width and height in the presenter. Overlays are still blended.
+    if (host_layout.presenter_v45) {
+        // larp 4.5: cmova r12d/r15d at these offsets of the plane loop.
+        patches.insert(patches.end(), {
+            {presenter + 0x0b, {0x45, 0x0f, 0x47, 0xe1}, {0x90, 0x90, 0x90, 0x90}},
+            {presenter + 0x12, {0x45, 0x0f, 0x47, 0xfa}, {0x90, 0x90, 0x90, 0x90}},
+            {presenter + 0x20, {0x45, 0x0f, 0x47, 0xe1}, {0x90, 0x90, 0x90, 0x90}},
+            {presenter + 0x27, {0x45, 0x0f, 0x47, 0xfa}, {0x90, 0x90, 0x90, 0x90}},
+            {presenter + 0x4f, {0x44, 0x0f, 0x47, 0xe2}, {0x90, 0x90, 0x90, 0x90}},
+            {presenter + 0x56, {0x44, 0x0f, 0x47, 0xf9}, {0x90, 0x90, 0x90, 0x90}},
+        });
+    } else {
+        patches.insert(patches.end(), {
+            {presenter + 0x0b, {0x41, 0x0f, 0x47, 0xf8}, {0x90, 0x90, 0x90, 0x90}},
+            {presenter + 0x12, {0x45, 0x0f, 0x47, 0xf9}, {0x90, 0x90, 0x90, 0x90}},
+            {presenter + 0x20, {0x41, 0x0f, 0x47, 0xf8}, {0x90, 0x90, 0x90, 0x90}},
+            {presenter + 0x27, {0x45, 0x0f, 0x47, 0xf9}, {0x90, 0x90, 0x90, 0x90}},
+            {presenter + 0x4c, {0x0f, 0x47, 0xf9}, {0x90, 0x90, 0x90}},
+            {presenter + 0x52, {0x44, 0x0f, 0x47, 0xf8}, {0x90, 0x90, 0x90, 0x90}},
+        });
+    }
+    patches.push_back({host_layout.controller, controller_prologue_for(host_layout.controller_v45),
+        absolute_jump(reinterpret_cast<std::uintptr_t>(track_controller))});
+    // Sites larp 4.5 changed are patched only when found (stage 2 of the port).
+    if (host_layout.composite) patches.push_back(composite_viewport_patch(image));
+    if (host_layout.mouse_normalize) patches.push_back(menu_mouse_position_patch());
+    if (host_layout.map_verified) {
+        const auto resume_branch = host_layout.map_resume + 2;
+        patches.push_back(map_mouse_update_patch(image));
         // The lock's slow path also rejoins the map update.
-        {resume_branch, relative(host_layout.map_update + 15, resume_branch + 4),
-            relative(host_layout.map_update, resume_branch + 4)},
-    });
+        patches.push_back({resume_branch, relative(host_layout.map_update + 15, resume_branch + 4),
+            relative(host_layout.map_update, resume_branch + 4)});
+    }
     return true;
 }
 
 const Byte* menu_reason() {
     // CNF's menu-mouse predicate returns a Rust &str in RAX/RDX, or a null RAX.
     using MenuState = const Byte* (*)();
+    if (!host_layout.menu_state) return nullptr;
     __try {
         return reinterpret_cast<MenuState>(host + host_layout.menu_state)();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1461,6 +1575,8 @@ const Byte* menu_reason() {
 
 constexpr std::string_view fullscreen_states[]{
     "frontend", "map", "pause_menu", "menu_pause", "user_pause", "sys_pause", "shop_menu", "modal",
+    // larp 4.5 names: the loading screens report no_local_player.
+    "hud_pause_menu", "hud_shop_menu", "extra_pause", "no_local_player",
 };
 
 // The fullscreen state CNF reports as its index in fullscreen_states, or none or other.
