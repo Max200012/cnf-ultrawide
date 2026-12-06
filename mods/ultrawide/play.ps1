@@ -7,10 +7,32 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $bin = Join-Path $root 'bin'
-$ini = Join-Path $root 'options.ini'
-. (Join-Path $bin 'options.ps1')
-$options = Read-Options $ini
-if (-not $options['game_dir']) { throw 'Set the game directory with configure.cmd first.' }
+# Since the larp update there is no bin\options.ps1 and options.ini holds neither game_dir nor resolution:
+# the game's folder is in game-dir.txt (configure.cmd writes it), the resolution in the title's
+# data\7952987A\settings.ini (F10 changes it).
+function Read-KeyValues([string]$path) {
+    $o = @{}
+    if (Test-Path -LiteralPath $path) {
+        foreach ($line in Get-Content -LiteralPath $path -Encoding UTF8) {
+            $t = ($line -replace '[;#].*$', '').Trim()
+            if (-not $t -or $t.StartsWith('[')) { continue }
+            $k, $v = $t -split '=', 2 | ForEach-Object { $_.Trim() }
+            if ($null -ne $v) { $o[$k.ToLowerInvariant()] = $v }
+        }
+    }
+    $o
+}
+$options = Read-KeyValues (Join-Path $root 'options.ini')
+if (-not $options['game_dir']) {
+    $gameFile = Join-Path $root 'game-dir.txt'
+    if (-not (Test-Path -LiteralPath $gameFile)) { throw 'Set the game directory with configure.cmd first.' }
+    $options['game_dir'] = (Get-Content -LiteralPath $gameFile -TotalCount 1 -Encoding UTF8).Trim()
+}
+if (-not $options['resolution']) {
+    $titleSettings = Read-KeyValues (Join-Path $root 'data\7952987A\settings.ini')
+    $options['resolution'] = if ($titleSettings['resolution']) { $titleSettings['resolution'].ToLowerInvariant() } else { 'default' }
+}
+
 
 # mods\ultrawide\settings.ini: `key = value` lines, `;` or `#` starts a comment. The values go to the
 # DLL as written; it checks them and logs a value it does not take to logs\play.log.

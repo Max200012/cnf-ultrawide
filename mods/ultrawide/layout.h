@@ -81,6 +81,13 @@ std::uint32_t find_unique(const MappedImage& image, ImageSection section, const 
     return 0;
 }
 
+// A host site that larp v2026.12.06-amd-4.5 changed: found when unique, else 0 without a message. The
+// features built on it stay off until the site is ported (see resolve_host_layout).
+std::uint32_t find_optional(const MappedImage& image, ImageSection section, const char* signature) {
+    const auto matches = find_matches(image, section, signature);
+    return matches.size() == 1 ? matches.front() : 0;
+}
+
 struct GameLayout {
     std::uint32_t settings_copy, sdr_mode, aspect_operand, map_center, map_set_active;
     std::array<std::uint32_t, 5> camera_calls;
@@ -195,6 +202,16 @@ struct HostLayout {
     std::uint32_t map_update, map_resume, map_controller_path, mouse_xy, mouse_active, map_helpers;
     bool composite_arguments_verified = false;
     bool composite_draw_verified = false;
+    bool map_verified = false; // map update, resume and cursor found and consistent
+    bool presenter_v45 = false, controller_v45 = false; // larp 4.5's register allocation and frame size
+    // larp 4.5: the RSSetViewports site of a plane, with the viewport, the plane's resource and the
+    // blend flag in CNF's frame. composite_v45 is set when they were all recognized.
+    bool composite_v45 = false;
+    // Where CNF keeps a plane's state in its frame (RBP): the render target's CPU handle, the pipeline,
+    // the viewport (later the scissor), the blend flag, the plane's resource and its format. The
+    // defaults are larp before 4.5. larp 4.5 also binds 3 root constants (root parameter 1).
+    std::uint32_t frame_rtv = 0x270, frame_pipeline = 0x2c0, frame_viewport = 0x298, frame_blend = 0x2cf,
+                  frame_plane = 0x348, frame_format = 0x350, frame_constants = 0;
     std::uint32_t root_signature = 0; // CNF's compositor root signature pointer, for the overlay probe.
     // CNF's ring of 64 shader-visible descriptors for planes: its counter, the descriptor size and the
     // ring's CPU and GPU starts. The GPU HUD layout takes its own slots from it.
@@ -235,14 +252,109 @@ constexpr Byte composite_draw_tail[composite_draw_size - composite_viewport_size
     0xff, 0x50, 0x60,                                                   // call DrawInstanced
 };
 
+// larp 4.5: what follows the viewport: the scissor from the packed target size in r15, the topology
+// and the draw. The HUD layout replaces it (with the viewport, 130 bytes) like before 4.5.
+constexpr Byte composite_draw_tail_v45[composite_draw_size - composite_viewport_size]{
+    0x48, 0xc7, 0x85, 0xb0, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   // mov qword [rbp+0x2b0], 0
+    0x4c, 0x89, 0xbd, 0xb8, 0x02, 0x00, 0x00,                           // mov [rbp+0x2b8], r15
+    0x48, 0x8b, 0x07, 0x4c, 0x8d, 0x85, 0xb0, 0x02, 0x00, 0x00,         // mov rax, [rdi]; lea r8, [rbp+0x2b0]
+    0x48, 0x89, 0xf9, 0xba, 0x01, 0x00, 0x00, 0x00,                     // mov rcx, rdi; mov edx, 1
+    0xff, 0x90, 0xb0, 0x00, 0x00, 0x00,                                 // call RSSetScissorRects
+    0x48, 0x8b, 0x07, 0x48, 0x89, 0xf9, 0xba, 0x04, 0x00, 0x00, 0x00,   // mov rax, [rdi]; mov rcx, rdi; mov edx, 4
+    0xff, 0x90, 0xa0, 0x00, 0x00, 0x00,                                 // call IASetPrimitiveTopology
+    0x48, 0x8b, 0x07, 0xc7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00,   // mov rax, [rdi]; mov dword [rsp+0x20], 0
+    0x48, 0x89, 0xf9, 0xba, 0x03, 0x00, 0x00, 0x00,                     // mov rcx, rdi; mov edx, 3
+    0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x45, 0x31, 0xc9,               // mov r8d, 1; xor r9d, r9d
+    0xff, 0x50, 0x60,                                                   // call DrawInstanced
+};
+
+// larp 4.5: the draw after the viewport, CNF's root signature, root constants and descriptor ring.
+void resolve_composite_v45(const MappedImage& image, ImageSection body, std::uint32_t site, HostLayout& result) {
+    const auto data = image.section(".data");
+    result.composite_draw_verified = std::memcmp(image.base + site + composite_viewport_size,
+        composite_draw_tail_v45, sizeof(composite_draw_tail_v45)) == 0;
+    if (!result.composite_draw_verified) {
+        std::fputs("cnf-ultrawide: CNF compositor draw was not recognized; the HUD stays at 16:9\n", stderr);
+        return;
+    }
+    // SetGraphicsRootSignature(global); SetPipelineState([rbp+0x2d8]); SetGraphicsRootDescriptorTable(0, r14).
+    const auto state = find_matches(image, body,
+        "48 8B 15 ?? ?? ?? ?? 48 89 F9 FF 90 F0 00 00 00 48 8B 07 48 89 F9 48 8B 95 D8 02 00 00 "
+        "FF 90 C8 00 00 00 48 8B 07 48 89 F9 31 D2 4D 89 F0 FF 90 00 01 00 00");
+    // SetGraphicsRoot32BitConstants(1, 3, [rbp+0x260], 0).
+    const auto constants = find_matches(image, body,
+        "4C 8D 8D 60 02 00 00 48 89 F9 BA 01 00 00 00 41 B8 03 00 00 00 FF 90 20 01 00 00");
+    // OMSetRenderTargets(1, [rbp+0x280], FALSE, nullptr).
+    const auto target = find_matches(image, body,
+        "4C 8D 85 80 02 00 00 48 89 F9 BA 01 00 00 00 45 31 C9 FF 90 70 01 00 00");
+    const auto root = state.size() == 1 ? image.relative_target(state.front() + 3) : 0;
+    if (root && data.contains(root, sizeof(std::uintptr_t)) && constants.size() == 1 && target.size() == 1) {
+        result.root_signature = root;
+        result.frame_constants = 0x260;
+    } else {
+        std::fputs("cnf-ultrawide: CNF compositor state was not recognized; the HUD stays at 16:9\n", stderr);
+        result.composite_draw_verified = false;
+        return;
+    }
+    // The plane's slot: lock xadd [counter], r14d; imul r14d, [increment]; r9 = [cpu] + r14; r14 += [gpu].
+    const auto ring = find_matches(image, body,
+        "41 BE 01 00 00 00 F0 44 0F C1 35 ?? ?? ?? ?? 48 8B 95 C8 03 00 00 41 83 E6 3F 89 45 A8 "
+        "48 B8 04 00 00 00 88 16 00 00 48 89 45 AC F2 0F 10 05 ?? ?? ?? ?? 44 0F AF 35 ?? ?? ?? ?? "
+        "4C 8B 0D ?? ?? ?? ?? 4D 01 F1 4C 03 35 ?? ?? ?? ??");
+    if (ring.size() == 1) {
+        const auto at = ring.front();
+        result.ring_counter = image.relative_target(at + 11);
+        result.ring_increment = image.relative_target(at + 55);
+        result.ring_cpu = image.relative_target(at + 62);
+        result.ring_gpu = image.relative_target(at + 72);
+        if (!data.contains(result.ring_counter, 4) || !data.contains(result.ring_increment, 4) ||
+            !data.contains(result.ring_cpu, 8) || !data.contains(result.ring_gpu, 8)) {
+            result.ring_counter = 0;
+        }
+    }
+    if (!result.ring_counter) {
+        // The plane's descriptor table is found through the ring: without it there is no HUD layout.
+        std::fputs("cnf-ultrawide: CNF descriptor ring was not recognized; the HUD stays at 16:9\n", stderr);
+        result.composite_draw_verified = false;
+    }
+}
+
 bool resolve_host_layout(const MappedImage& image, HostLayout& result, bool super_ultrawide) {
     const auto text = image.section(".text");
     const auto data = image.section(".data");
     result.read_only_data = image.section(".rdata");
-    result.composite = find_unique(image, text,
+    // Since larp 4.5 CNF fits a plane of another aspect into the target itself (centered); the old
+    // viewport site is gone. Without it the HUD stays at 16:9 in the center.
+    result.composite = find_optional(image, text,
         "F2 0F 10 05 ?? ?? ?? ?? F2 0F 11 85 A8 02 00 00 48 8B 07 4C 8D 85 98 02 00 00 "
-        "48 89 F9 BA 01 00 00 00 FF 90 A8 00 00 00", "CNF compositor viewport");
-    if (super_ultrawide && result.composite && text.contains(result.composite - 0x900, 0x900)) {
+        "48 89 F9 BA 01 00 00 00 FF 90 A8 00 00 00");
+    if (!result.composite) {
+        // larp 4.5: movsd xmm0, [depth range]; movsd [rbp+0x2c0], xmm0; RSSetViewports(1, [rbp+0x2b0]).
+        // The plane's resource is the 6th argument ([rbp+0x3c8]), the blend flag the 8th, kept at
+        // [rbp+0x2e7] by the prologue. Check both in the function before the site.
+        const auto site = find_optional(image, text,
+            "F2 0F 10 05 ?? ?? ?? ?? F2 0F 11 85 C0 02 00 00 48 8B 07 4C 8D 85 B0 02 00 00 "
+            "48 89 F9 BA 01 00 00 00 FF 90 A8 00 00 00");
+        if (site && text.contains(site - 0xc00, 0xc00)) {
+            const ImageSection body{site - 0xc00, 0xc00};
+            const auto blend = find_matches(image, body,
+                "44 0F B6 AD D8 03 00 00 44 8B B5 C0 03 00 00 44 89 B5 D4 02 00 00 44 88 AD E7 02 00 00");
+            const auto plane = find_matches(image, body, "48 8B 95 C8 03 00 00 41 83 E6 3F");
+            if (blend.size() == 1 && plane.size() == 1 && blend.front() < plane.front()) {
+                result.composite = site;
+                result.composite_v45 = true;
+                result.composite_arguments_verified = super_ultrawide;
+                result.frame_rtv = 0x280;
+                result.frame_pipeline = 0x2d8;
+                result.frame_viewport = 0x2b0;
+                result.frame_blend = 0x2e7;
+                result.frame_plane = 0x3c8;
+                result.frame_format = 0x3d0;
+                resolve_composite_v45(image, body, site, result);
+            }
+        }
+    }
+    if (super_ultrawide && result.composite && !result.composite_v45 && text.contains(result.composite - 0x900, 0x900)) {
         const ImageSection setup{result.composite - 0x900, 0x900};
         const auto arguments = find_matches(image, setup,
             "4C 89 85 48 02 00 00 48 89 95 40 02 00 00 0F B6 B5 58 03 00 00 8B BD 40 03 00 00 "
@@ -258,14 +370,14 @@ bool resolve_host_layout(const MappedImage& image, HostLayout& result, bool supe
             std::fputs("cnf-ultrawide: CNF 32:9 compositor arguments were not recognized\n", stderr);
         }
     }
-    if (result.composite && text.contains(result.composite, composite_draw_size)) {
+    if (result.composite && !result.composite_v45 && text.contains(result.composite, composite_draw_size)) {
         result.composite_draw_verified = std::memcmp(image.base + result.composite + composite_viewport_size,
             composite_draw_tail, sizeof(composite_draw_tail)) == 0;
         if (!result.composite_draw_verified) {
             std::fputs("cnf-ultrawide: CNF compositor draw was not recognized; the HUD stays at 16:9\n", stderr);
         }
     }
-    if (result.composite_draw_verified && result.composite > composite_state_size) {
+    if (result.composite_draw_verified && !result.composite_v45 && result.composite > composite_state_size) {
         const ImageSection state{result.composite - static_cast<std::uint32_t>(composite_state_size),
             static_cast<std::uint32_t>(composite_state_size)};
         const auto matches = find_matches(image, state, composite_state_signature);
@@ -292,17 +404,33 @@ bool resolve_host_layout(const MappedImage& image, HostLayout& result, bool supe
             std::fputs("cnf-ultrawide: CNF descriptor ring was not recognized; HUD boundaries are placed a few frames late\n", stderr);
         }
     }
-    result.mouse_normalize = find_unique(image, text,
+    result.mouse_normalize = find_optional(image, text,
         "66 41 0F 6E C4 66 41 0F C4 C7 01 66 0F 61 C0 F3 0F 2A C8 66 0F 72 E0 10 "
-        "F3 0F 2A D1 0F 5B C0 0F 14 D1 0F 5E C2", "CNF menu mouse position");
-    result.controller = find_unique(image, text,
-        "41 56 56 57 53 48 81 EC E8 00 00 00 48 89 54 24 20 48 83 FA 03 0F 87 ?? ?? ?? ?? "
-        "45 89 C2 44 2B 54 D1 04 44 0F B6 1C D1", "CNF controller reader");
-    result.presenter = find_unique(image, text,
-        "44 8B 42 E4 44 8B 4A E8 41 39 F8 41 0F 47 F8 45 39 F9 45 0F 47 F9 "
-        "44 8B 42 FC 44 8B 0A 41 39 F8 41 0F 47 F8 45 39 F9 45 0F 47 F9 48 83 C0 02 48 83 C2 30 "
-        "48 39 C1 75 C8 41 F6 C6 01 74 18 48 8D 04 40 8B 4C C6 0C 8B 44 C6 10 39 F9 0F 47 F9 "
-        "44 39 F8 44 0F 47 F8", "CNF primary presenter");
+        "F3 0F 2A D1 0F 5B C0 0F 14 D1 0F 5E C2");
+    // larp 4.5: the same reader with a frame of 0x108 bytes (was 0xE8).
+    result.controller = find_optional(image, text,
+        "41 56 56 57 53 48 81 EC 08 01 00 00 48 89 54 24 20 48 83 FA 03 0F 87 ?? ?? ?? ?? "
+        "45 89 C2 44 2B 54 D1 04 44 0F B6 1C D1");
+    result.controller_v45 = result.controller != 0;
+    if (!result.controller) {
+        result.controller = find_unique(image, text,
+            "41 56 56 57 53 48 81 EC E8 00 00 00 48 89 54 24 20 48 83 FA 03 0F 87 ?? ?? ?? ?? "
+            "45 89 C2 44 2B 54 D1 04 44 0F B6 1C D1", "CNF controller reader");
+    }
+    // larp 4.5: the same loop over the planes, now with the sizes in r12d/r15d and the planes at r8.
+    result.presenter = find_optional(image, text,
+        "45 8B 48 E4 45 8B 50 E8 45 39 E1 45 0F 47 E1 45 39 FA 45 0F 47 FA "
+        "45 8B 48 FC 45 8B 10 45 39 E1 45 0F 47 E1 45 39 FA 45 0F 47 FA 48 83 C1 02 49 83 C0 30 "
+        "48 39 CA 75 C8 40 F6 C7 01 74 1C 48 8D 0C 49 41 8B 54 CD 0C 41 8B 4C CD 10 44 39 E2 44 0F 47 E2 "
+        "44 39 F9 44 0F 47 F9");
+    result.presenter_v45 = result.presenter != 0;
+    if (!result.presenter) {
+        result.presenter = find_unique(image, text,
+            "44 8B 42 E4 44 8B 4A E8 41 39 F8 41 0F 47 F8 45 39 F9 45 0F 47 F9 "
+            "44 8B 42 FC 44 8B 0A 41 39 F8 41 0F 47 F8 45 39 F9 45 0F 47 F9 48 83 C0 02 48 83 C2 30 "
+            "48 39 C1 75 C8 41 F6 C6 01 74 18 48 8D 04 40 8B 4C C6 0C 8B 44 C6 10 39 F9 0F 47 F9 "
+            "44 39 F8 44 0F 47 F8", "CNF primary presenter");
+    }
     const auto mode = find_unique(image, text,
         "48 BF 00 0F 00 00 70 08 00 00 48 89 7C 24 20 48 8B 05 ?? ?? ?? ?? 48 83 F8 02 "
         "0F 87 ?? ?? ?? ?? 0F B6 15 ?? ?? ?? ?? 0F B6 C2 8D 48 FF", "CNF output descriptor");
@@ -315,31 +443,47 @@ bool resolve_host_layout(const MappedImage& image, HostLayout& result, bool supe
         if (!text.contains(frontend, 12) || image.read<Byte>(frontend + 7) != 0x74 ||
             std::memcmp(image.base + frontend + 9, "\x48\x8d\x05", 3) != 0) continue;
         if (result.menu_state) {
-            std::fputs("cnf-ultrawide: CNF menu state is ambiguous\n", stderr);
-            return false;
+            result.menu_state = 0; // ambiguous: leave the menu features off
+            break;
         }
         result.menu_state = candidate;
     }
-    if (!result.menu_state) std::fputs("cnf-ultrawide: CNF menu state was not found\n", stderr);
-    result.map_update = find_unique(image, text,
+    if (!result.menu_state) {
+        // larp 4.5: the same predicate, now starting with `cmp byte [rsi+…], 0; je; lea rax, "frontend"; mov edx, 8`.
+        const auto candidate = find_optional(image, text,
+            "56 57 53 48 83 EC 40 48 8B 35 ?? ?? ?? ?? 48 85 F6 0F 84 ?? ?? ?? ?? 80 BE ?? ?? ?? ?? 00 "
+            "74 ?? 48 8D 05 ?? ?? ?? ?? BA 08 00 00 00");
+        const auto label = candidate ? image.relative_target(candidate + 35) : 0;
+        if (label && result.read_only_data.contains(label, 8) && std::memcmp(image.base + label, "frontend", 8) == 0) {
+            result.menu_state = candidate;
+        }
+    }
+    result.map_update = find_optional(image, text,
         "0F B6 05 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 0F B6 05 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? "
-        "0F B6 05 ?? ?? ?? ?? 84 C0 74 24 80 BF 59 01 00 00 00 75 1B", "CNF map update");
-    result.map_resume = find_unique(image, text,
+        "0F B6 05 ?? ?? ?? ?? 84 C0 74 24 80 BF 59 01 00 00 00 75 1B");
+    result.map_resume = find_optional(image, text,
         "0F 85 ?? ?? ?? ?? 44 89 F0 44 09 F8 0F 84 ?? ?? ?? ?? 41 F6 C6 01 0F 84 ?? ?? ?? ?? "
-        "0F B6 05 ?? ?? ?? ?? 84 C0 74 24 80 BF 59 01 00 00", "CNF map update resume");
-    const auto mouse = find_unique(image, text,
-        "C6 83 8B 04 00 00 02 8B 05 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 48 C1 E1 20 48 09 C8 48 89 45 D0",
-        "CNF map cursor position");
-    if (!result.composite || !result.mouse_normalize || !result.controller || !result.presenter || !mode ||
-        !result.menu_state || !result.map_update || !result.map_resume || !mouse || !result.read_only_data.size) return false;
+        "0F B6 05 ?? ?? ?? ?? 84 C0 74 24 80 BF 59 01 00 00");
+    const auto mouse = find_optional(image, text,
+        "C6 83 8B 04 00 00 02 8B 05 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 48 C1 E1 20 48 09 C8 48 89 45 D0");
+    // The picture needs the presenter, the output mode and the controller reader; the rest is optional.
+    if (!result.controller || !result.presenter || !mode || !result.read_only_data.size) return false;
     result.output_mode = mode + 2;
-    result.mouse_active = image.relative_target(result.map_update + 3);
-    result.map_helpers = image.relative_target(result.map_update + 18);
-    result.map_controller_path = image.relative_target(result.map_update + 11);
-    result.mouse_xy = image.relative_target(mouse + 9);
-    // Rust places zero-initialized globals in the virtual tail of the writable section.
-    return data.contains(result.mouse_active) && data.contains(result.map_helpers) &&
-        data.contains(result.mouse_xy, 8) && image.relative_target(mouse + 15) == result.mouse_xy + 4 &&
-        result.map_controller_path == result.map_resume + 6 &&
-        image.relative_target(result.map_resume + 2) == result.map_update + 15;
+    if (result.map_update && result.map_resume && mouse) {
+        result.mouse_active = image.relative_target(result.map_update + 3);
+        result.map_helpers = image.relative_target(result.map_update + 18);
+        result.map_controller_path = image.relative_target(result.map_update + 11);
+        result.mouse_xy = image.relative_target(mouse + 9);
+        // Rust places zero-initialized globals in the virtual tail of the writable section.
+        result.map_verified = data.contains(result.mouse_active) && data.contains(result.map_helpers) &&
+            data.contains(result.mouse_xy, 8) && image.relative_target(mouse + 15) == result.mouse_xy + 4 &&
+            result.map_controller_path == result.map_resume + 6 &&
+            image.relative_target(result.map_resume + 2) == result.map_update + 15;
+    }
+    if (!result.map_verified) result.mouse_active = result.map_helpers = result.mouse_xy = 0;
+    if (!result.composite) std::fputs("cnf-ultrawide: CNF compositor viewport not found; the HUD is not fitted\n", stderr);
+    if (!result.mouse_normalize) std::fputs("cnf-ultrawide: CNF menu mouse position not found; menu mouse left to larp\n", stderr);
+    if (!result.menu_state) std::fputs("cnf-ultrawide: CNF menu state not found; no side bars for fullscreen menus\n", stderr);
+    if (!result.map_verified) std::fputs("cnf-ultrawide: CNF map mouse not found; map mouse left to larp\n", stderr);
+    return true;
 }
