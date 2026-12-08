@@ -28,8 +28,7 @@ if (Test-Path -LiteralPath $settingsFile) {
 }
 if ($AspectRatio) { $settings['aspect_ratio'] = $AspectRatio }
 if ($settings['aspect_ratio'] -notin '21:9', '32:9') {
-    throw ("${settingsFile}: aspect_ratio must be 21:9 or 32:9 (the display's shape), not $($settings['aspect_ratio']). " +
-        "Set aspect_ratio = 21:9 in that file. For a 16:9 display use series-x.cmd or series-s.cmd; the HUD width is hud_aspect.")
+    throw "${settingsFile}: aspect_ratio is 21:9 or 32:9, not $($settings['aspect_ratio'])"
 }
 
 $required = @(

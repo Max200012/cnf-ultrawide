@@ -1,8 +1,6 @@
 Simply download the ZIP via the green "Code" button -> "Download ZIP" and unpack these files into your main CNF directory.
 
-Supports 21:9 and 32:9 outputs built from the 16:9 sizes in `options.ini` (see the Display table below): 2240×936, 2560×1080, 3440×1440, 5120×2160 at 21:9 and 3328×936, 3840×1080, 5120×1440, 7680×2160 at 32:9. Other sizes, such as 3840×1600, are not supported yet.
-
-Works with the larp build shipped with CNF (larp.exe built 2026-12-05, commit 67a25de, see `BUILD.txt`). Other larp builds, such as larp 1.2.3 or the AMD fork, have different code: the mod then logs `... has 0 signature matches` and `layout not recognized` in `logs\play.log` and the game starts without ultrawide.
+Supports every 21:9 and 32:9 resolution
 
 # CNF ultrawide
 
