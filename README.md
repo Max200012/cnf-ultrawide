@@ -4,6 +4,10 @@ Supports every 21:9 and 32:9 resolution
 
 # CNF ultrawide
 
+Supports 21:9 and 32:9 outputs built from the 16:9 sizes in `options.ini` (see the Display table below): 2240×936, 2560×1080, 3440×1440, 5120×2160 at 21:9 and 3328×936, 3840×1080, 5120×1440, 7680×2160 at 32:9. Other sizes, such as 3840×1600, are set with `display` in `settings.ini`.
+
+Works with the larp build shipped with CNF (larp.exe built 2026-12-05, commit 67a25de, see `BUILD.txt`). Other larp builds, such as larp 1.2.3 or the AMD fork, have different code: the mod then logs `... has 0 signature matches` and `layout not recognized` in `logs\play.log` and the game starts without ultrawide. larp-amd 4.6.1 and later show ultrawide by themselves (21:9 and 32:9 sizes, including 3840×1600, in their `resolution` option), without this mod.
+
 Run `ultrawide-series-x.cmd` or `ultrawide-series-s.cmd` from the CNF folder to select the corresponding console profile. Both launchers read the game folder, FPS cap, memory budget, and add-ons from `options.ini`. Use `-Intro` to play the intro video or `-Check` to verify that the required files are present without launching the game.
 
 The Series S launcher selects the original Series S profile through CNF. Both profiles share the ultrawide display and input code. After a run, `logs\play.log` records the selected profile and the ultrawide output size.
@@ -17,6 +21,7 @@ The mod discovers the code and data it needs when CNF loads the game image. Upda
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `aspect_ratio` | `21:9` | `21:9` or `32:9`. The `-AspectRatio` launcher option overrides it. |
+| `display` | `auto` | The output size. `auto` takes it from `resolution` in `options.ini` and `aspect_ratio`. A size such as `3840x1600` is used as it is: wider than 16:9 and at most 32:9 at its height, a four-digit width and a height from 600 to 2160. |
 | `fov_scale` | `1.0` | Multiplies the camera's vertical FOV, which otherwise matches 16:9. Values below 1 bring the camera closer. The range is 0.3–2.0. |
 | `hud_aspect` | `16:9` | The width of the gameplay HUD: `16:9`, `21:9`, `32:9`, any `W:H`, or a number such as `2.66667`. It is limited to the display width. |
 | `hud_edge` | `0.25` | The fraction of the 16:9 interface width that moves to each side. The range is 0.05–0.45. |
@@ -46,7 +51,7 @@ The mod uses `resolution` in `options.ini` to select an ultrawide output at laun
 | `1664x936` | 2240×936 | 3328×936 | 1664×936 |
 | `1280x720` | 1720×720 | 2560×720 | 1280×720 |
 
-When the selected output matches the Windows display resolution, the game fills the monitor in a borderless window. The standard launchers use the resolution in `options.ini` directly.
+With `display = 3840x1600` (or another size) in `settings.ini`, the output has that size and the centered interface is 16:9 at its height (2844×1600). When the selected output matches the Windows display resolution, the game fills the monitor in a borderless window. The standard launchers use the resolution in `options.ini` directly.
 
 The 3D scene uses the ultrawide aspect ratio and the render scale selected in the game. The 16:9 interface layer, including the HUD and loading screen artwork, keeps its proportions in the center unless `hud_aspect` widens the HUD. Fullscreen menus, including the Map, Log, and Progress tabs, have black bars on both sides. Mouse clicks use the center area. Full-display recording captures the window overlay that draws the bars.
 
@@ -56,7 +61,7 @@ The map uses the last mouse or controller input, including input before it opens
 
 To move the mod, copy the `mods\ultrawide` folder (including `settings.ini`), `ultrawide-series-x.cmd`, `ultrawide-series-s.cmd`, and `bin\dxgi.dll` from this package. Both launchers use the original `bin\larp.exe`, the saves in `data\`, the cache in `cache\`, and the shaders and libraries in `bin\`. For a standard launch, use `series-x.cmd` or `series-s.cmd`.
 
-The DLL source is in `ultrawide.cpp` and `layout.h` and is licensed under GPL-3.0-or-later. The in-memory game settings are based on [larp's 3440×1440 support](https://github.com/gamingwithhomie/larp/pull/182).
+The DLL source is in `ultrawide.cpp` and `layout.h` and is licensed under GPL-3.0-or-later.
 
 
 For any individual troubleshooting, contact me on Fluxer - Max200012#6609

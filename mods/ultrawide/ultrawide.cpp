@@ -47,7 +47,9 @@ constexpr wchar_t bar_class[] = L"CnfUltrawideBar";
 constexpr std::uint32_t camera_stub_offset = 64;
 constexpr std::uint32_t aspect_stub_offset = 80;
 constexpr std::uint32_t fov_stub_offset = 84;
-constexpr std::size_t game_code_size = fov_stub_offset + sizeof(float);
+constexpr std::uint32_t finish_relay_offset = 96; // mov rax, guarded_view_finish; jmp rax
+constexpr std::size_t finish_relay_size = 12;
+constexpr std::size_t game_code_size = finish_relay_offset + finish_relay_size;
 
 // Values of mods\ultrawide\settings.ini, passed by play.ps1 through the environment.
 struct Settings {
@@ -329,7 +331,36 @@ bool apply_patches(Byte* image, const std::vector<Patch>& patches) {
     return true;
 }
 
+// A custom output size from settings.ini's display key: WIDTHxHEIGHT, as 3840x1600. CNF's
+// resolution table holds 8- and 9-character labels, so the width has four digits and the height
+// three or four. The output is wider than 16:9 and at most 32:9.
+bool select_custom_output(const char* text) {
+    const std::string_view size(text);
+    const auto x = size.find('x');
+    if (x == std::string_view::npos) return false;
+    std::uint32_t width = 0, height = 0;
+    const auto [width_end, width_error] = std::from_chars(size.data(), size.data() + x, width);
+    const auto [height_end, height_error] = std::from_chars(size.data() + x + 1, size.data() + size.size(), height);
+    if (width_error != std::errc{} || width_end != size.data() + x || height_error != std::errc{} ||
+        height_end != size.data() + size.size() || width < 1000 || width > 9999 || height < 600 || height > 2160) return false;
+    const DisplayMode mode{width, height};
+    if (width <= mode.ui_width() || width > mode.ui_width() * 2) return false;
+    output = mode;
+    // hud_aspect = 21:9: the width 21:9 has at this height, as 3440 at 1440, within the output.
+    ultrawide_width = std::min(width, static_cast<std::uint32_t>(std::lround(height * (3440.0 / 1440.0))));
+    std::snprintf(resolution, sizeof(resolution), "%ux%u", output.width, output.height);
+    return true;
+}
+
 bool select_output_mode() {
+    char display[16]{};
+    const DWORD display_length = GetEnvironmentVariableA("CNF_ULTRAWIDE_DISPLAY", display, sizeof(display));
+    if (display_length != 0 && std::strcmp(display, "auto") != 0) {
+        if (display_length < sizeof(display) && select_custom_output(display)) return true;
+        std::fprintf(stderr, "cnf-ultrawide: settings.ini display = %s is not a supported size\n", display);
+        return false;
+    }
+
     char aspect[sizeof("32:9")]{};
     const DWORD aspect_length = GetEnvironmentVariableA("CNF_ULTRAWIDE_ASPECT_RATIO", aspect, sizeof(aspect));
     const bool double_width = aspect_length == 4 && std::strcmp(aspect, "32:9") == 0;
@@ -1510,6 +1541,241 @@ bool photo_mode_active() {
     }
 }
 
+// The guard of gamingwithhomie/larp pull request #103 (GPL-3.0-or-later), for larp builds without it,
+// as CNF's: the title's view finish job (frameheap_view_finish_fill_items) looks up each object of
+// the view's list in the frame's instance map, and its probe has no end. An object the map does not
+// hold keeps it turning, the frame never begins, and the title's watchdog ends the game: the hang
+// after the binoculars scene of the first mission. The guard asks the map first, as the job will, and
+// leaves such objects out of the list for that one call. The offsets are those of larp's table for
+// game build 1.0.2.1; the job's first bytes are checked before anything is placed.
+namespace finish_guard {
+constexpr std::uint32_t function = 0x31890;
+constexpr Byte prologue[]{0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38};
+constexpr std::size_t view_at = 0x184;
+constexpr std::uint32_t lists = 0x8563f08;
+constexpr std::size_t list_stride = 16, count_at = 4, entries_at = 8;
+constexpr std::size_t entry = 24, entry_object_at = 0, entry_entity_at = 8;
+constexpr std::size_t skip_at = 0x33c;
+constexpr Byte skip_bit = 4;
+constexpr std::uint32_t map = 0x876fc48;
+constexpr std::size_t map_group = 0x90;
+constexpr std::size_t pool_at = 0x30;
+constexpr std::uint32_t pools = 0xabbe7c0;
+constexpr std::size_t pool_stride_at = 8, pool_generations_at = 0x28;
+constexpr std::uint32_t most_entries = 1u << 16;
+
+using Finish = std::uint64_t (*)(std::uintptr_t);
+std::atomic<Finish> previous{nullptr};
+std::uintptr_t image = 0;    // The title image when the job's code was recognized, else 0.
+Byte* relay = nullptr;       // Our jump to guarded_view_finish, near the image.
+std::atomic<std::uint64_t> cases{0};
+
+template<class T>
+T load(std::uintptr_t address) {
+    T value;
+    std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+    return value;
+}
+
+// The object's key in the map as the job forms it, or false when its pool has no descriptor.
+bool instance_key(std::uintptr_t object, std::size_t pool, std::uint32_t& key) {
+    if (object == 0) {
+        key = 0x1ffff;
+        return true;
+    }
+    const auto descriptor = load<std::uintptr_t>(image + pools + sizeof(std::uint64_t) * (pool & 0x1f));
+    if (descriptor == 0) return false;
+    const auto base = load<std::uintptr_t>(descriptor);
+    const auto stride = load<std::uint32_t>(descriptor + pool_stride_at);
+    const auto generations = load<std::uintptr_t>(descriptor + pool_generations_at);
+    if (stride == 0 || generations == 0 || object < base) return false;
+    const auto index = static_cast<std::uint32_t>((object - base) / stride) & 0x1ffff;
+    const auto generation = load<std::uint32_t>(generations + sizeof(std::uint32_t) * index);
+    key = index | (static_cast<std::uint32_t>(pool) & 0x1f) << 17 | ((generation << 5) & 0xffc00000u);
+    return true;
+}
+
+// Whether the map holds key, probed as its inserter probes it: a group with an empty slot ends it.
+bool map_holds(std::uint32_t key) {
+    const auto groups_n = load<std::uint32_t>(image + map);
+    const auto groups = load<std::uintptr_t>(image + map + sizeof(std::uint64_t));
+    if (groups_n == 0 || groups == 0 || (groups_n & (groups_n - 1)) != 0) return false;
+    std::uint32_t h = key ^ key >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    h *= 0xc2b2ae35u;
+    h ^= h >> 16;
+    const auto tag = static_cast<Byte>(h & 0x7f);
+    auto group = (h >> 7) & (groups_n - 1);
+    for (std::uint32_t n = 0; n < groups_n; ++n) {
+        const auto at = groups + map_group * group;
+        bool empty = false;
+        for (std::size_t i = 0; i < 16; ++i) {
+            const auto control = load<Byte>(at + i);
+            if (control == tag && load<std::uint32_t>(at + 16 + 8 * i) == key) return true;
+            empty |= control == 0x80;
+        }
+        if (empty) return false;
+        group = (group + 1) & (groups_n - 1);
+    }
+    return false;
+}
+
+// Whether the job would turn for ever on the entry: the map does not hold its object.
+bool unheld(std::uintptr_t entries, std::uint32_t i) {
+    const auto at = entries + entry * i;
+    const auto entity = load<std::uintptr_t>(at + entry_entity_at);
+    if (entity != 0 && (load<Byte>(entity + skip_at) & skip_bit) != 0) return false;
+    const auto object = load<std::uintptr_t>(at + entry_object_at);
+    const std::size_t pool = object == 0 ? 0 : load<Byte>(object + pool_at);
+    std::uint32_t key = 0;
+    return instance_key(object, pool, key) && !map_holds(key);
+}
+
+struct View {
+    std::uintptr_t list = 0;
+    std::uintptr_t entries = 0;
+    std::uint32_t count = 0;
+    std::int32_t id = -1;
+    std::uint32_t first = 0; // The first entry the map does not hold.
+};
+
+// The view's list when one of its objects is not in the map, else false. A fault reading the title's
+// structures leaves the list as it is.
+bool find_unheld(std::uintptr_t vis, View& view) {
+    __try {
+        if (vis == 0) return false;
+        view.id = load<std::int32_t>(vis + view_at);
+        if (view.id < 0) return false;
+        view.list = image + lists + list_stride * static_cast<std::uint32_t>(view.id);
+        view.count = *reinterpret_cast<const volatile std::uint32_t*>(view.list + count_at);
+        view.entries = *reinterpret_cast<const volatile std::uintptr_t*>(view.list + entries_at);
+        if (view.entries == 0 || view.count == 0 || view.count > most_entries) return false;
+        for (std::uint32_t i = 0; i < view.count; ++i) {
+            if (unheld(view.entries, i)) {
+                view.first = i;
+                return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Copies the entries the map holds into kept; returns their number, or count on a fault.
+std::uint32_t copy_held(const View& view, std::uint64_t* kept) {
+    constexpr std::size_t words = entry / sizeof(std::uint64_t);
+    std::uint32_t n = 0;
+    __try {
+        for (std::uint32_t i = 0; i < view.count; ++i) {
+            if (i >= view.first && unheld(view.entries, i)) continue;
+            std::memcpy(kept + std::size_t{n} * words, reinterpret_cast<const void*>(view.entries + entry * i), entry);
+            ++n;
+        }
+        return n;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return view.count;
+    }
+}
+
+std::uint64_t guarded_view_finish(std::uintptr_t vis) {
+    const auto original = previous.load(std::memory_order_acquire);
+    View view{};
+    if (!find_unheld(vis, view)) return original(vis);
+    std::vector<std::uint64_t> kept(std::size_t{view.count} * (entry / sizeof(std::uint64_t)));
+    const auto held = copy_held(view, kept.data());
+    if (held >= view.count) return original(vis);
+    const auto n = cases.fetch_add(1, std::memory_order_relaxed);
+    if (n < 32 || (n & (n + 1)) == 0) {
+        std::fprintf(stderr, "cnf-ultrawide: view finish: the frame's instance map does not hold %u of view %d's %u "
+            "objects; left out so the finish job does not turn for ever (case %llu)\n",
+            view.count - held, view.id, view.count, static_cast<unsigned long long>(n + 1));
+    }
+    const auto entries_slot = reinterpret_cast<volatile std::uintptr_t*>(view.list + entries_at);
+    const auto count_slot = reinterpret_cast<volatile std::uint32_t*>(view.list + count_at);
+    *entries_slot = reinterpret_cast<std::uintptr_t>(kept.data());
+    *count_slot = held;
+    const auto result = original(vis);
+    *entries_slot = view.entries;
+    *count_slot = view.count;
+    return result;
+}
+
+// At the image's load, before larp places its own detours: checks the job's code and the globals,
+// and writes our relay into the nearby code page.
+void prepare(const MappedImage& title, Byte* code) {
+    const auto data = title.section(".data");
+    if (!title.header || function + sizeof(prologue) > title.header->OptionalHeader.SizeOfImage ||
+        std::memcmp(title.base + function, prologue, sizeof(prologue)) != 0 ||
+        !data.contains(lists, list_stride) || !data.contains(map, 16) || !data.contains(pools, 32 * sizeof(std::uint64_t))) {
+        std::fputs("cnf-ultrawide: view finish job not recognized; the binoculars scene guard is off\n", stderr);
+        return;
+    }
+    relay = code + finish_relay_offset;
+    const auto jump = absolute_jump(reinterpret_cast<std::uintptr_t>(guarded_view_finish));
+    std::memcpy(relay, jump.data(), jump.size());
+    image = reinterpret_cast<std::uintptr_t>(title.base);
+}
+
+// Puts the guard in front of the job once larp's detour is there, as an E9 jump at the job's entry
+// to larp's relay, whose copy of the first bytes is the job's own. Called by the window worker until
+// it returns true. The entry is 16-byte aligned, so one 8-byte exchange writes the new jump.
+bool install(bool title_running) {
+    if (!image || !relay) return true;
+    const auto entry_word = reinterpret_cast<volatile LONG64*>(image + function);
+    const auto now = static_cast<std::uint64_t>(*entry_word);
+    Byte bytes[8];
+    std::memcpy(bytes, &now, sizeof(bytes));
+    if (std::memcmp(bytes, prologue, 6) == 0) {
+        // Not hooked yet: wait until the title runs, after which larp places no detour.
+        if (title_running) {
+            std::fputs("cnf-ultrawide: larp did not hook the view finish job; the binoculars scene guard is off\n", stderr);
+            return true;
+        }
+        return false;
+    }
+    std::int32_t displacement_to_larp;
+    std::memcpy(&displacement_to_larp, bytes + 1, sizeof(displacement_to_larp));
+    const auto larp_relay = image + function + 5 + static_cast<std::intptr_t>(displacement_to_larp);
+    constexpr Byte relay_jump[]{0xff, 0x25, 0x00, 0x00, 0x00, 0x00};
+    bool recognized = bytes[0] == 0xe9 && bytes[5] == 0xcc;
+    __try {
+        recognized = recognized && std::memcmp(reinterpret_cast<const void*>(larp_relay), relay_jump, sizeof(relay_jump)) == 0 &&
+            std::memcmp(reinterpret_cast<const void*>(larp_relay + 14), prologue, 6) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        recognized = false;
+    }
+    if (!recognized) {
+        // larp may be writing its jump right now; give up only once the title runs.
+        if (!title_running) return false;
+        std::fputs("cnf-ultrawide: the view finish job's entry was not recognized; the binoculars scene guard is off\n", stderr);
+        return true;
+    }
+    previous.store(reinterpret_cast<Finish>(larp_relay), std::memory_order_release);
+    const auto to_relay = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(relay)) -
+        static_cast<std::int64_t>(image + function + 5);
+    if (to_relay < INT32_MIN || to_relay > INT32_MAX) {
+        std::fputs("cnf-ultrawide: the guard's relay is out of reach; the binoculars scene guard is off\n", stderr);
+        return true;
+    }
+    const auto relative_jump = static_cast<std::int32_t>(to_relay);
+    std::memcpy(bytes + 1, &relative_jump, sizeof(relative_jump));
+    std::uint64_t replaced;
+    std::memcpy(&replaced, bytes, sizeof(replaced));
+    DWORD old_protection;
+    if (!VirtualProtect(const_cast<LONG64*>(entry_word), sizeof(LONG64), PAGE_EXECUTE_READWRITE, &old_protection)) return true;
+    const bool placed = InterlockedCompareExchange64(entry_word, static_cast<LONG64>(replaced), static_cast<LONG64>(now)) ==
+        static_cast<LONG64>(now);
+    DWORD ignored;
+    VirtualProtect(const_cast<LONG64*>(entry_word), sizeof(LONG64), old_protection, &ignored);
+    FlushInstructionCache(GetCurrentProcess(), const_cast<LONG64*>(entry_word), sizeof(LONG64));
+    std::fputs(placed ? "cnf-ultrawide: binoculars scene guard (larp pull request #103) placed before larp's view finish hook\n" :
+        "cnf-ultrawide: the view finish job's entry changed meanwhile; the binoculars scene guard is off\n", stderr);
+    return true;
+}
+} // namespace finish_guard
+
 HWND make_bar(HWND owner) {
     const auto bar = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         bar_class, L"", WS_POPUP, 0, 0, 0, 0, owner, nullptr, self, nullptr);
@@ -1549,6 +1815,8 @@ DWORD WINAPI window_worker(void*) {
     HWND right = nullptr;
     bool was_visible = false;
     bool was_photo_mode = false;
+    bool guard_done = false;
+    bool title_screen_seen = false;
     int previous_state = menu_none;
     RECT previous{};
     for (;;) {
@@ -1560,6 +1828,10 @@ DWORD WINAPI window_worker(void*) {
         // Publish the layout for the compositor. CNF reports gameplay as no menu state; the title
         // and loading screens report another state, and their artwork stays centered.
         const int state = menu_state();
+        // larp places its detours before the title runs: once the title has shown a screen and
+        // gameplay followed, a job without larp's detour will not get one.
+        if (state != menu_none) title_screen_seen = true;
+        if (!guard_done) guard_done = finish_guard::install(game && title_screen_seen && state == menu_none);
         const bool menu = state >= 0;
         const bool photo_script = menu && photo_mode_active();
         hud_layout.store(photo_script ? HudLayout::photo : state == menu_none ? HudLayout::gameplay : HudLayout::centered,
@@ -1659,6 +1931,15 @@ bool is_game_image(const MappedImage& image) {
         _strnicmp(reinterpret_cast<const char*>(image.base + info.Name), game_name, sizeof(game_name)) == 0;
 }
 
+bool is_larp_amd(const MappedImage& runner) {
+    constexpr std::string_view marker = "larp-amd is tested with";
+    const auto data = runner.section(".rdata");
+    if (!data.size) return false;
+    const auto* begin = reinterpret_cast<const char*>(runner.base + data.rva);
+    const std::string_view text(begin, data.size);
+    return text.find(marker) != std::string_view::npos;
+}
+
 HMODULE WINAPI map_image(LPCWSTR path, HANDLE file, DWORD flags) {
     const HMODULE module = load_image(path, file, flags);
     if (!module || !path || title_image || (reinterpret_cast<std::uintptr_t>(module) & 3)) return module;
@@ -1676,6 +1957,11 @@ HMODULE WINAPI map_image(LPCWSTR path, HANDLE file, DWORD flags) {
         !host_patches(runner, runner_patches) ||
         !validate_patches(runner, runner_patches)) {
         std::fputs("cnf-ultrawide: layout not recognized; starting with original display and input settings\n", stderr);
+        if (is_larp_amd(runner)) {
+            std::fputs("cnf-ultrawide: this is larp-amd, not CNF's larp: the mod supports only CNF's build. larp-amd 4.6.1 "
+                "and later show ultrawide by themselves: set resolution in options.ini (as 3440x1440) and start "
+                "series-x.cmd without this mod\n", stderr);
+        }
         return module;
     }
 
@@ -1686,6 +1972,7 @@ HMODULE WINAPI map_image(LPCWSTR path, HANDLE file, DWORD flags) {
         return module;
     }
     const auto title_patches = game_patches(image, code);
+    finish_guard::prepare(image, code);
     DWORD old_protection;
     if (!validate_patches(image, title_patches) ||
         !VirtualProtect(code, game_code_size, PAGE_EXECUTE_READ, &old_protection) ||
